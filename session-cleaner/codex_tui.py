@@ -1,5 +1,6 @@
-"""Codex CLI session browser: project list (grouped by cwd) -> session list
--> message viewer, built on the shared browser_tui.ListDrillTUI engine.
+"""Codex CLI + Codex/ChatGPT desktop session browser: project list (grouped by
+cwd) -> session list -> message viewer, built on the shared
+browser_tui.ListDrillTUI engine.
 """
 
 import codex_backend as backend
@@ -37,6 +38,10 @@ class CodexCleanerTUI(ListDrillTUI):
         sz = format_size(s.file_size) if s.file_size else "—"
         prompt_count = f"{s.history_count}p" if s.history_count else "  "
         flags = ""
+        if s.app_only:
+            flags += " [app-only]"
+        elif s.in_app_db:
+            flags += " [app]"
         if s.orphan_file:
             flags += " [file-only]"
         if s.orphan_index:
@@ -54,6 +59,14 @@ class CodexCleanerTUI(ListDrillTUI):
     def _empty_fields_for_mid(self, s):
         if not s:
             return []
+        if s.app_only:
+            status = "app-only"
+        elif s.orphan_file:
+            status = "file-only"
+        elif s.orphan_index:
+            status = "index-only"
+        else:
+            status = "OK"
         return [
             ("ID", s.session_id),
             ("Updated", s.updated_at or "(unknown)"),
@@ -61,7 +74,9 @@ class CodexCleanerTUI(ListDrillTUI):
             ("Prompts", str(s.history_count)),
             ("File size", format_size(s.file_size) if s.file_size else "(none on disk)"),
             ("File path", s.file_path or "(none)"),
-            ("Status", "file-only" if s.orphan_file else "index-only" if s.orphan_index else "OK"),
+            ("App DB", "yes" if s.in_app_db else "no"),
+            ("Source", s.source or "(cli/unknown)"),
+            ("Status", status),
         ]
 
     # ---- confirm dialogs ----------------------------------------------
@@ -79,12 +94,14 @@ class CodexCleanerTUI(ListDrillTUI):
     def _delete_mid_one(self, s):
         r = backend.delete_session(s.session_id)
         return (f"Deleted: {self._mid_name(s)} (index:{r['index']}, "
-                f"history:{r['history']}, file:{format_size(r['file'])})")
+                f"history:{r['history']}, file:{format_size(r['file'])}, "
+                f"app:{r['app']})")
 
     def _delete_mid_many(self, sessions):
         r = backend.delete_sessions([s.session_id for s in sessions])
         return (f"Deleted {r['files']} sessions "
-                f"(index:{r['index']}, history:{r['history']}, {format_size(r['bytes'])})")
+                f"(index:{r['index']}, history:{r['history']}, "
+                f"{format_size(r['bytes'])}, app:{r['app']})")
 
     def _delete_top_many(self, projects):
         all_sessions = [s for p in projects for s in p.sessions]
@@ -92,4 +109,5 @@ class CodexCleanerTUI(ListDrillTUI):
 
     def _reconcile_action(self):
         r = backend.reconcile_sessions()
-        return f"{r['file_orphans']} file-only, {r['index_orphans']} index-only sessions"
+        return (f"{r['file_orphans']} file-only, {r['index_orphans']} index-only, "
+                f"{r['app_orphans']} app-only sessions")

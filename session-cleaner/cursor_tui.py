@@ -21,6 +21,7 @@ import os
 import cursor_backend as backend
 from browser_tui import VIEW_CONFIRM, VIEW_MESSAGES, VIEW_MID, VIEW_TOP, ListDrillTUI
 from common import format_relative_ms, format_size
+from tui_kit import clamp_list_offset, list_page_size, move_list_cursor
 
 VIEW_AGENTS = "agents"
 VIEW_AGENT_MEMBERS = "agent_members"
@@ -103,9 +104,11 @@ class CursorCleanerTUI(ListDrillTUI):
         # Agent projects (Cursor "glass" Background Agents)
         self.agent_projects = []
         self.agent_cursor = 0
+        self.agent_offset = 0
         self.current_agent = None
         self.agent_members = []
         self.amem_cursor = 0
+        self.amem_offset = 0
 
         # CLI chats (cursor-agent) — a second, independently-scanned
         # ListDrillTUI embedded here; see CursorCliChatsTUI above.
@@ -286,6 +289,7 @@ class CursorCleanerTUI(ListDrillTUI):
     def _enter_agents(self):
         self.agent_projects = backend.scan_agent_projects()
         self.agent_cursor = 0
+        self.agent_offset = 0
         self.view = VIEW_AGENTS
 
     def _enter_agent_members(self):
@@ -294,7 +298,30 @@ class CursorCleanerTUI(ListDrillTUI):
         self.current_agent = self.agent_projects[self.agent_cursor]
         self.agent_members = backend.get_agent_members(self.current_agent.project_id)
         self.amem_cursor = 0
+        self.amem_offset = 0
         self.view = VIEW_AGENT_MEMBERS
+
+    def _agent_page_size(self) -> int:
+        # header + sep + blank/footer + detail note
+        return list_page_size(content_chrome=5)
+
+    def _amem_page_size(self) -> int:
+        # header + detail + sep + footer
+        return list_page_size(content_chrome=5)
+
+    def _move_agent_cursor(self, delta: int):
+        n = len(self.agent_projects)
+        self.agent_cursor = move_list_cursor(self.agent_cursor, delta, n)
+        self.agent_offset = clamp_list_offset(
+            self.agent_cursor, self.agent_offset, self._agent_page_size(), n,
+        )
+
+    def _move_amem_cursor(self, delta: int):
+        n = len(self.agent_members)
+        self.amem_cursor = move_list_cursor(self.amem_cursor, delta, n)
+        self.amem_offset = clamp_list_offset(
+            self.amem_cursor, self.amem_offset, self._amem_page_size(), n,
+        )
 
     def _enter_agent_member_messages(self):
         if not self.agent_members or self.amem_cursor >= len(self.agent_members):
@@ -347,7 +374,14 @@ class CursorCleanerTUI(ListDrillTUI):
         lines = [("class:header", " Cursor Agent Projects (Background Agents)\n")]
         lines.append(("class:separator", " " + "─" * 80 + "\n"))
 
-        for i, a in enumerate(self.agent_projects):
+        n = len(self.agent_projects)
+        page = self._agent_page_size()
+        self.agent_offset = clamp_list_offset(self.agent_cursor, self.agent_offset, page, n)
+        start = self.agent_offset
+        end = min(n, start + page)
+
+        for i in range(start, end):
+            a = self.agent_projects[i]
             cursor = i == self.agent_cursor
             marker = "▸ " if cursor else "  "
             style = "class:cursor" if cursor else ""
@@ -363,9 +397,10 @@ class CursorCleanerTUI(ListDrillTUI):
 
         total_mem = sum(len(a.member_ids) for a in self.agent_projects)
         total_sz = sum(a.attributed_size for a in self.agent_projects)
+        range_note = f"  [{start + 1}-{end}/{n}]" if n > page else ""
         lines.append(("class:footer",
                        f"\n  {len(self.agent_projects)} agent projects, {total_mem} members, "
-                       f"~{format_size(total_sz)} attributable agent cache\n"))
+                       f"~{format_size(total_sz)} attributable agent cache{range_note}\n"))
         lines.append(("class:detail",
                        "  Real chats that are also agent members are preserved on delete; "
                        "use Reconcile (r) to sweep leftover agent blobs.\n"))
@@ -379,7 +414,14 @@ class CursorCleanerTUI(ListDrillTUI):
         lines.append(("class:detail", f"  workspace: {a.workspace_path}\n"))
         lines.append(("class:separator", " " + "─" * 80 + "\n"))
 
-        for i, m in enumerate(self.agent_members):
+        n = len(self.agent_members)
+        page = self._amem_page_size()
+        self.amem_offset = clamp_list_offset(self.amem_cursor, self.amem_offset, page, n)
+        start = self.amem_offset
+        end = min(n, start + page)
+
+        for i in range(start, end):
+            m = self.agent_members[i]
             cursor = i == self.amem_cursor
             marker = "▸ " if cursor else "  "
             style = "class:cursor" if cursor else ""
@@ -393,9 +435,10 @@ class CursorCleanerTUI(ListDrillTUI):
             lines.append((style if cursor else kstyle, f"{kind}\n"))
 
         real = len(a.composer_member_ids)
+        range_note = f"  [{start + 1}-{end}/{n}]" if n > page else ""
         lines.append(("class:footer",
                        f"\n  {len(self.agent_members)} members ({real} real chats preserved on delete, "
-                       f"{len(self.agent_members) - real} agent-only)\n"))
+                       f"{len(self.agent_members) - real} agent-only){range_note}\n"))
         return lines
 
     def _render_main(self):
@@ -423,20 +466,20 @@ class CursorCleanerTUI(ListDrillTUI):
                 ("class:toolbar", " c:CLI chats  "),
                 ("class:toolbar", " Enter:Open  "),
                 ("class:toolbar", " q:Quit  "),
-                ("class:toolbar", " ↑↓:Navigate  "),
+                ("class:toolbar", " ↑↓/PgUp/PgDn:Navigate  "),
             ] + ([("class:toolbar.count", f" {sel} selected  ")] if sel else [])
         elif self.view == VIEW_AGENTS:
             return [
                 ("class:toolbar", " Enter:Members  "),
                 ("class:toolbar", " d:Delete project  "),
                 ("class:toolbar", " Esc:Back  "),
-                ("class:toolbar", " ↑↓:Navigate  "),
+                ("class:toolbar", " ↑↓/PgUp/PgDn:Navigate  "),
             ]
         elif self.view == VIEW_AGENT_MEMBERS:
             return [
                 ("class:toolbar", " Enter:View chat  "),
                 ("class:toolbar", " Esc:Back  "),
-                ("class:toolbar", " ↑↓:Navigate  "),
+                ("class:toolbar", " ↑↓/PgUp/PgDn:Navigate  "),
             ]
         return super()._render_toolbar()
 
@@ -472,10 +515,10 @@ class CursorCleanerTUI(ListDrillTUI):
         if self._in_cli_mode():
             self.cli_browser._handle_up(event)
         elif self.view == VIEW_AGENTS and self.agent_projects:
-            self.agent_cursor = max(0, self.agent_cursor - 1)
+            self._move_agent_cursor(-1)
             event.app.invalidate()
         elif self.view == VIEW_AGENT_MEMBERS and self.agent_members:
-            self.amem_cursor = max(0, self.amem_cursor - 1)
+            self._move_amem_cursor(-1)
             event.app.invalidate()
         else:
             super()._handle_up(event)
@@ -484,10 +527,10 @@ class CursorCleanerTUI(ListDrillTUI):
         if self._in_cli_mode():
             self.cli_browser._handle_down(event)
         elif self.view == VIEW_AGENTS and self.agent_projects:
-            self.agent_cursor = min(len(self.agent_projects) - 1, self.agent_cursor + 1)
+            self._move_agent_cursor(1)
             event.app.invalidate()
         elif self.view == VIEW_AGENT_MEMBERS and self.agent_members:
-            self.amem_cursor = min(len(self.agent_members) - 1, self.amem_cursor + 1)
+            self._move_amem_cursor(1)
             event.app.invalidate()
         else:
             super()._handle_down(event)
@@ -495,12 +538,24 @@ class CursorCleanerTUI(ListDrillTUI):
     def _handle_page_up(self, event):
         if self._in_cli_mode():
             self.cli_browser._handle_page_up(event)
+        elif self.view == VIEW_AGENTS and self.agent_projects:
+            self._move_agent_cursor(-self._agent_page_size())
+            event.app.invalidate()
+        elif self.view == VIEW_AGENT_MEMBERS and self.agent_members:
+            self._move_amem_cursor(-self._amem_page_size())
+            event.app.invalidate()
         else:
             super()._handle_page_up(event)
 
     def _handle_page_down(self, event):
         if self._in_cli_mode():
             self.cli_browser._handle_page_down(event)
+        elif self.view == VIEW_AGENTS and self.agent_projects:
+            self._move_agent_cursor(self._agent_page_size())
+            event.app.invalidate()
+        elif self.view == VIEW_AGENT_MEMBERS and self.agent_members:
+            self._move_amem_cursor(self._amem_page_size())
+            event.app.invalidate()
         else:
             super()._handle_page_down(event)
 

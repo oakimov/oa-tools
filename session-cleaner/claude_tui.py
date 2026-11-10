@@ -14,7 +14,16 @@ from claude_backend import (
     extract_block_text,
 )
 from common import format_size, format_date_short, format_tool_call, format_tool_result, is_within
-from tui_kit import ConfirmMixin, MessageScrollMixin, bind_keys, require_tui, run_custom
+from tui_kit import (
+    ConfirmMixin,
+    MessageScrollMixin,
+    bind_keys,
+    clamp_list_offset,
+    list_page_size,
+    move_list_cursor,
+    require_tui,
+    run_custom,
+)
 
 try:
     from prompt_toolkit.application.current import get_app
@@ -70,13 +79,16 @@ class ClaudeCleanerTUI(ConfirmMixin, MessageScrollMixin):
         self.view = VIEW_PROJECTS
 
         self.proj_cursor = 0
+        self.proj_offset = 0
         self.sel_proj = set()
 
         self.current_project = None
         self.detail_pane = "conversations"
         self.conv_cursor = 0
+        self.conv_offset = 0
         self.sel_conv = set()
         self.mem_cursor = 0
+        self.mem_offset = 0
         self.conv_sort_key = "date"
         self.conv_sort_desc = True
 
@@ -96,6 +108,7 @@ class ClaudeCleanerTUI(ConfirmMixin, MessageScrollMixin):
         self.status_message = "Ready"
         self.all_plans = []
         self.plan_cursor = 0
+        self.plan_offset = 0
 
     # ------------------------------------------------------------------
     # Helpers
@@ -145,8 +158,10 @@ class ClaudeCleanerTUI(ConfirmMixin, MessageScrollMixin):
             return
         self.current_project = self.projects[self.proj_cursor]
         self.conv_cursor = 0
+        self.conv_offset = 0
         self.sel_conv.clear()
         self.mem_cursor = 0
+        self.mem_offset = 0
         self.detail_pane = "conversations"
         self.show_mcp = False
         self._enter_view(VIEW_PROJECT_DETAIL)
@@ -430,6 +445,7 @@ class ClaudeCleanerTUI(ConfirmMixin, MessageScrollMixin):
 
     def _enter_plans(self):
         self.plan_cursor = 0
+        self.plan_offset = 0
         self._enter_view(VIEW_PLANS)
 
     def _delete_plan_item(self):
@@ -561,7 +577,14 @@ class ClaudeCleanerTUI(ConfirmMixin, MessageScrollMixin):
     def _render_projects(self):
         lines = [("class:header", " Projects\n")]
         lines.append(("class:separator", " " + "─" * 80 + "\n"))
-        for i, proj in enumerate(self.projects):
+        n = len(self.projects)
+        # Frame border/title (~2) + header/sep (~2)
+        page = list_page_size(content_chrome=4, layout_chrome=6)
+        self.proj_offset = clamp_list_offset(self.proj_cursor, self.proj_offset, page, n)
+        start = self.proj_offset
+        end = min(n, start + page)
+        for i in range(start, end):
+            proj = self.projects[i]
             is_cursor = i == self.proj_cursor
             is_selected = i in self.sel_proj
             n_convs = len(proj.conversations)
@@ -586,6 +609,8 @@ class ClaudeCleanerTUI(ConfirmMixin, MessageScrollMixin):
             lines.append((style, line))
         if not self.projects:
             lines.append(("", "  (no projects found)\n"))
+        elif n > page:
+            lines.append(("class:footer", f"\n  [{start + 1}-{end}/{n}]\n"))
         return lines
 
     # ------------------------------------------------------------------
@@ -602,7 +627,14 @@ class ClaudeCleanerTUI(ConfirmMixin, MessageScrollMixin):
 
         is_active = self.detail_pane == "conversations"
         convs = self._sorted_convs()
-        for i, conv in enumerate(convs):
+        n = len(convs)
+        # Frame + header/sep/footer chrome inside the left pane
+        page = list_page_size(content_chrome=5, layout_chrome=6)
+        self.conv_offset = clamp_list_offset(self.conv_cursor, self.conv_offset, page, n)
+        start = self.conv_offset
+        end = min(n, start + page)
+        for i in range(start, end):
+            conv = convs[i]
             is_cursor = i == self.conv_cursor and is_active
             is_selected = i in self.sel_conv
             name = conv.title or conv.slug or conv.session_id[:12]
@@ -625,7 +657,8 @@ class ClaudeCleanerTUI(ConfirmMixin, MessageScrollMixin):
         if not convs:
             lines.append(("", "  (no conversations)\n"))
 
-        lines.append(("class:footer", f"\n  {len(convs)} conversations\n"))
+        range_note = f"  [{start + 1}-{end}/{n}]" if n > page else ""
+        lines.append(("class:footer", f"\n  {len(convs)} conversations{range_note}\n"))
         return lines
 
     def _render_mem_list(self):
@@ -636,30 +669,45 @@ class ClaudeCleanerTUI(ConfirmMixin, MessageScrollMixin):
         lines.append(("class:separator", " " + "─" * 28 + "\n"))
 
         json_key = backend.find_json_key_for_dir(self.config, proj.encoded_dir) if self.config else None
+        mcp_chrome = 0
         if json_key:
             status = backend.get_project_mcp_status(self.config, json_key)
             local_set = set(status["local"])
             if status["enabled"]:
                 lines.append(("class:header", " Enabled:\n"))
+                mcp_chrome += 1
                 for srv in status["enabled"]:
                     style = "class:mcp_local" if srv in local_set else "class:mcp_global"
                     lines.append((style, f"   {srv}\n"))
+                    mcp_chrome += 1
             if status["disabled"]:
                 lines.append(("class:detail", " Disabled:\n"))
+                mcp_chrome += 1
                 for srv in status["disabled"]:
                     lines.append(("class:detail", f"   {srv}\n"))
+                    mcp_chrome += 1
             if not status["enabled"] and not status["disabled"]:
                 lines.append(("", "  (no MCP servers)\n"))
+                mcp_chrome += 1
         else:
             lines.append(("", "  (no .claude.json entry)\n"))
+            mcp_chrome += 1
 
         lines.append(("class:separator", " " + "─" * 28 + "\n"))
+        mcp_chrome += 1
 
         is_active = self.detail_pane == "memories"
         mems = proj.memories
+        n = len(mems)
+        # header/sep already counted above; leave room for mem header + footer + plans
+        page = list_page_size(content_chrome=6 + mcp_chrome, layout_chrome=6)
+        self.mem_offset = clamp_list_offset(self.mem_cursor, self.mem_offset, page, n)
+        start = self.mem_offset
+        end = min(n, start + page) if n else 0
         if mems:
             lines.append(("class:header", " Memories\n"))
-        for i, mem in enumerate(mems):
+        for i in range(start, end):
+            mem = mems[i]
             is_cursor = i == self.mem_cursor and is_active
             marker = "▸ " if is_cursor else "  "
             line = f" {marker}{mem.name:<23.23} [{mem.mem_type or '?'}]\n"
@@ -668,7 +716,8 @@ class ClaudeCleanerTUI(ConfirmMixin, MessageScrollMixin):
             if is_cursor and mem.description:
                 lines.append(("class:detail", f"    {mem.description[:42]}\n"))
 
-        lines.append(("class:footer", f"\n  {len(mems)} memories\n"))
+        range_note = f"  [{start + 1}-{end}/{n}]" if n > page else ""
+        lines.append(("class:footer", f"\n  {len(mems)} memories{range_note}\n"))
 
         plans = self._get_project_plans(proj.encoded_dir)
         if plans:
@@ -732,7 +781,14 @@ class ClaudeCleanerTUI(ConfirmMixin, MessageScrollMixin):
             lines.append(("", "  (no plans found)\n"))
             return lines
 
-        for i, plan in enumerate(self.all_plans):
+        n = len(self.all_plans)
+        page = list_page_size(content_chrome=4)
+        self.plan_offset = clamp_list_offset(self.plan_cursor, self.plan_offset, page, n)
+        start = self.plan_offset
+        end = min(n, start + page)
+
+        for i in range(start, end):
+            plan = self.all_plans[i]
             is_cursor = i == self.plan_cursor
             ts = format_date_short(plan.timestamp)
             has_file = "file" if plan.plan_paths else "no file"
@@ -752,8 +808,10 @@ class ClaudeCleanerTUI(ConfirmMixin, MessageScrollMixin):
         removable = sum(1 for p in self.all_plans
                         if p.status in (PLAN_APPROVED, PLAN_CANCELLED) and p.plan_paths)
         pending = sum(1 for p in self.all_plans if p.status == backend.PLAN_PENDING)
+        range_note = f" | [{start + 1}-{end}/{n}]" if n > page else ""
         lines.append(("class:footer",
-                       f"\n  {len(self.all_plans)} plans | {removable} removable | {pending} pending\n"))
+                       f"\n  {len(self.all_plans)} plans | {removable} removable | "
+                       f"{pending} pending{range_note}\n"))
         return lines
 
     # ------------------------------------------------------------------
@@ -784,14 +842,14 @@ class ClaudeCleanerTUI(ConfirmMixin, MessageScrollMixin):
                 ("class:toolbar", " p:Plans cleanup  "),
                 ("class:toolbar", " r:Desktop cleanup  "),
                 ("class:toolbar", " q:Quit  "),
-                ("class:toolbar", " ↑↓:Navigate  "),
+                ("class:toolbar", " ↑↓/PgUp/PgDn:Navigate  "),
             ] + ([("class:toolbar.count", f" {len(self.sel_proj)} selected  ")] if self.sel_proj else [])
         elif self.view == VIEW_PLANS:
             return [
                 ("class:toolbar", " d:Delete plan  "),
                 ("class:toolbar", " a:Delete all removable  "),
                 ("class:toolbar", " Esc:Back  "),
-                ("class:toolbar", " ↑↓:Navigate  "),
+                ("class:toolbar", " ↑↓/PgUp/PgDn:Navigate  "),
             ]
         elif self.view == VIEW_PROJECT_DETAIL:
             items = [("class:toolbar", " Enter:Open  ")]
@@ -804,6 +862,7 @@ class ClaudeCleanerTUI(ConfirmMixin, MessageScrollMixin):
                 ("class:toolbar", " m:MCP status  "),
                 ("class:toolbar", " 1:Sort date  "),
                 ("class:toolbar", " 2:Sort size  "),
+                ("class:toolbar", " ↑↓/PgUp/PgDn:Navigate  "),
                 ("class:toolbar", " Esc:Back  "),
             ]
             if self.sel_conv:
@@ -816,13 +875,13 @@ class ClaudeCleanerTUI(ConfirmMixin, MessageScrollMixin):
             ]
         elif self.view == VIEW_CONVERSATION:
             return [
-                ("class:toolbar", " ↑↓:Scroll  "),
+                ("class:toolbar", " ↑↓/PgUp/PgDn:Scroll  "),
                 ("class:toolbar", " d:Delete  "),
                 ("class:toolbar", " Esc:Back  "),
             ]
         else:
             return [
-                ("class:toolbar", " ↑↓:Scroll  "),
+                ("class:toolbar", " ↑↓/PgUp/PgDn:Scroll  "),
                 ("class:toolbar", " Esc:Back  "),
             ]
 
@@ -849,18 +908,60 @@ class ClaudeCleanerTUI(ConfirmMixin, MessageScrollMixin):
     # Key dispatch
     # ------------------------------------------------------------------
 
+    def _proj_page_size(self) -> int:
+        return list_page_size(content_chrome=4, layout_chrome=6)
+
+    def _conv_page_size(self) -> int:
+        return list_page_size(content_chrome=5, layout_chrome=6)
+
+    def _mem_page_size(self) -> int:
+        return list_page_size(content_chrome=10, layout_chrome=6)
+
+    def _plan_page_size(self) -> int:
+        return list_page_size(content_chrome=4)
+
+    def _move_proj_cursor(self, delta: int):
+        n = len(self.projects)
+        self.proj_cursor = move_list_cursor(self.proj_cursor, delta, n)
+        self.proj_offset = clamp_list_offset(
+            self.proj_cursor, self.proj_offset, self._proj_page_size(), n,
+        )
+
+    def _move_conv_cursor(self, delta: int):
+        if not self.current_project:
+            return
+        n = len(self._sorted_convs())
+        self.conv_cursor = move_list_cursor(self.conv_cursor, delta, n)
+        self.conv_offset = clamp_list_offset(
+            self.conv_cursor, self.conv_offset, self._conv_page_size(), n,
+        )
+
+    def _move_mem_cursor(self, delta: int):
+        if not self.current_project:
+            return
+        n = len(self.current_project.memories)
+        self.mem_cursor = move_list_cursor(self.mem_cursor, delta, n)
+        self.mem_offset = clamp_list_offset(
+            self.mem_cursor, self.mem_offset, self._mem_page_size(), n,
+        )
+
+    def _move_plan_cursor(self, delta: int):
+        n = len(self.all_plans)
+        self.plan_cursor = move_list_cursor(self.plan_cursor, delta, n)
+        self.plan_offset = clamp_list_offset(
+            self.plan_cursor, self.plan_offset, self._plan_page_size(), n,
+        )
+
     def _handle_up(self, event):
         if self.view == VIEW_PROJECTS and self.projects:
-            self.proj_cursor = max(0, self.proj_cursor - 1)
+            self._move_proj_cursor(-1)
         elif self.view == VIEW_PLANS and self.all_plans:
-            self.plan_cursor = max(0, self.plan_cursor - 1)
+            self._move_plan_cursor(-1)
         elif self.view == VIEW_PROJECT_DETAIL:
             if self.detail_pane == "conversations" and self.current_project:
-                if self.current_project.conversations:
-                    self.conv_cursor = max(0, self.conv_cursor - 1)
+                self._move_conv_cursor(-1)
             elif self.current_project:
-                if self.current_project.memories:
-                    self.mem_cursor = max(0, self.mem_cursor - 1)
+                self._move_mem_cursor(-1)
         elif self.view == VIEW_CONVERSATION:
             self._handle_msg_up()
         elif self.view == VIEW_MEMORY and self.memory_body:
@@ -869,16 +970,14 @@ class ClaudeCleanerTUI(ConfirmMixin, MessageScrollMixin):
 
     def _handle_down(self, event):
         if self.view == VIEW_PROJECTS and self.projects:
-            self.proj_cursor = min(len(self.projects) - 1, self.proj_cursor + 1)
+            self._move_proj_cursor(1)
         elif self.view == VIEW_PLANS and self.all_plans:
-            self.plan_cursor = min(len(self.all_plans) - 1, self.plan_cursor + 1)
+            self._move_plan_cursor(1)
         elif self.view == VIEW_PROJECT_DETAIL:
             if self.detail_pane == "conversations" and self.current_project:
-                if self.current_project.conversations:
-                    self.conv_cursor = min(len(self.current_project.conversations) - 1, self.conv_cursor + 1)
+                self._move_conv_cursor(1)
             elif self.current_project:
-                if self.current_project.memories:
-                    self.mem_cursor = min(len(self.current_project.memories) - 1, self.mem_cursor + 1)
+                self._move_mem_cursor(1)
         elif self.view == VIEW_CONVERSATION:
             self._handle_msg_down()
         elif self.view == VIEW_MEMORY and self.memory_body:
@@ -887,18 +986,39 @@ class ClaudeCleanerTUI(ConfirmMixin, MessageScrollMixin):
         event.app.invalidate()
 
     def _handle_page_up(self, event):
-        if self.view == VIEW_CONVERSATION:
+        if self.view == VIEW_PROJECTS and self.projects:
+            self._move_proj_cursor(-self._proj_page_size())
+        elif self.view == VIEW_PLANS and self.all_plans:
+            self._move_plan_cursor(-self._plan_page_size())
+        elif self.view == VIEW_PROJECT_DETAIL:
+            if self.detail_pane == "conversations":
+                self._move_conv_cursor(-self._conv_page_size())
+            else:
+                self._move_mem_cursor(-self._mem_page_size())
+        elif self.view == VIEW_CONVERSATION:
             self._handle_msg_page_up()
         elif self.view == VIEW_MEMORY:
-            self.memory_scroll = max(0, self.memory_scroll - 25)
+            self.memory_scroll = max(0, self.memory_scroll - self._msg_page_step())
         event.app.invalidate()
 
     def _handle_page_down(self, event):
-        if self.view == VIEW_CONVERSATION:
+        if self.view == VIEW_PROJECTS and self.projects:
+            self._move_proj_cursor(self._proj_page_size())
+        elif self.view == VIEW_PLANS and self.all_plans:
+            self._move_plan_cursor(self._plan_page_size())
+        elif self.view == VIEW_PROJECT_DETAIL:
+            if self.detail_pane == "conversations":
+                self._move_conv_cursor(self._conv_page_size())
+            else:
+                self._move_mem_cursor(self._mem_page_size())
+        elif self.view == VIEW_CONVERSATION:
             self._handle_msg_page_down()
         elif self.view == VIEW_MEMORY and self.memory_body:
             body_lines = self.memory_body.split("\n")
-            self.memory_scroll = min(len(body_lines) - 1, self.memory_scroll + 25)
+            self.memory_scroll = min(
+                len(body_lines) - 1,
+                self.memory_scroll + self._msg_page_step(),
+            )
         event.app.invalidate()
 
     def _handle_enter(self, event):
@@ -959,6 +1079,7 @@ class ClaudeCleanerTUI(ConfirmMixin, MessageScrollMixin):
                 self.conv_sort_key = key
                 self.conv_sort_desc = True
             self.conv_cursor = 0
+            self.conv_offset = 0
         event.app.invalidate()
 
     def _handle_toggle_mcp(self, event):

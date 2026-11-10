@@ -89,6 +89,53 @@ def clamp(value: int, lo: int, hi: int) -> int:
     return max(lo, min(hi, value))
 
 
+def terminal_rows(default: int = 24) -> int:
+    """Best-effort terminal height for viewport sizing.
+
+    Prefer the live prompt_toolkit output size (tracks resize); fall back to
+    shutil / a constant when called outside a running app (e.g. unit tests).
+    """
+    try:
+        from prompt_toolkit.application.current import get_app
+        return get_app().output.get_size().rows
+    except Exception:
+        pass
+    try:
+        import shutil
+        return shutil.get_terminal_size((80, default)).lines
+    except Exception:
+        return default
+
+
+def list_page_size(content_chrome: int, layout_chrome: int = 4) -> int:
+    """How many list rows fit in the main pane.
+
+    `layout_chrome` is the fixed outer frame shared by `run_app` /
+    Claude's root HSplit (toolbar + 2 separators + status = 4).
+    `content_chrome` is view-specific header/footer/detail lines inside the
+    main pane that aren't list rows.
+    """
+    return max(1, terminal_rows() - layout_chrome - max(0, content_chrome))
+
+
+def clamp_list_offset(cursor: int, offset: int, page_size: int, n_items: int) -> int:
+    """Keep `offset` such that `cursor` stays inside the visible window."""
+    if n_items <= 0:
+        return 0
+    page_size = max(1, page_size)
+    if cursor < offset:
+        offset = cursor
+    elif cursor >= offset + page_size:
+        offset = cursor - page_size + 1
+    return clamp(offset, 0, max(0, n_items - page_size))
+
+
+def move_list_cursor(cursor: int, delta: int, n_items: int) -> int:
+    if n_items <= 0:
+        return 0
+    return clamp(cursor + delta, 0, n_items - 1)
+
+
 class ConfirmMixin:
     """Generic confirm-before-delete dialog state and rendering. The host TUI
     is responsible for its own view stack: it switches into/out of its confirm
@@ -195,9 +242,16 @@ class MessageScrollMixin:
         if self.current_messages:
             self.msg_scroll = min(len(self.current_messages) - 1, self.msg_scroll + 1)
 
+    def _msg_page_step(self) -> int:
+        # header + separator + footer ≈ 4 content lines inside the main pane
+        return list_page_size(content_chrome=4)
+
     def _handle_msg_page_up(self):
-        self.msg_scroll = max(0, self.msg_scroll - 25)
+        self.msg_scroll = max(0, self.msg_scroll - self._msg_page_step())
 
     def _handle_msg_page_down(self):
         if self.current_messages:
-            self.msg_scroll = min(len(self.current_messages) - 1, self.msg_scroll + 25)
+            self.msg_scroll = min(
+                len(self.current_messages) - 1,
+                self.msg_scroll + self._msg_page_step(),
+            )

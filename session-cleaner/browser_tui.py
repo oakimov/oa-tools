@@ -13,7 +13,15 @@ of this one. It still shares `tui_kit.MessageScrollMixin` and `ConfirmMixin`.
 """
 
 from common import format_size
-from tui_kit import ConfirmMixin, MessageScrollMixin, bind_keys, run_app
+from tui_kit import (
+    ConfirmMixin,
+    MessageScrollMixin,
+    bind_keys,
+    clamp_list_offset,
+    list_page_size,
+    move_list_cursor,
+    run_app,
+)
 
 VIEW_TOP = "top"
 VIEW_MID = "mid"
@@ -47,10 +55,12 @@ class ListDrillTUI(ConfirmMixin, MessageScrollMixin):
         self.view = VIEW_TOP
 
         self.top_cursor = 0
+        self.top_offset = 0
         self.current_top = None
         self.sel_top = set()
 
         self.mid_cursor = 0
+        self.mid_offset = 0
         self.current_mid = None
         self.sel_mid = set()
 
@@ -156,6 +166,7 @@ class ListDrillTUI(ConfirmMixin, MessageScrollMixin):
             return
         self.current_top = self.top_items[self.top_cursor]
         self.mid_cursor = 0
+        self.mid_offset = 0
         self.sel_mid.clear()
         self.view = VIEW_MID
 
@@ -175,11 +186,42 @@ class ListDrillTUI(ConfirmMixin, MessageScrollMixin):
     def _rescan(self):
         self.top_items = self._scan_top()
         self.top_cursor = min(self.top_cursor, max(0, len(self.top_items) - 1)) if self.top_items else 0
+        self.top_offset = clamp_list_offset(
+            self.top_cursor, self.top_offset, self._top_page_size(), len(self.top_items),
+        )
         if self.current_top:
             found = [t for t in self.top_items if self._top_label(t) == self._top_label(self.current_top)]
             self.current_top = found[0] if found else None
             self.mid_cursor = 0
+            self.mid_offset = 0
             self.sel_mid.clear()
+
+    def _top_page_size(self) -> int:
+        # header + separator + blank + footer
+        return list_page_size(content_chrome=4)
+
+    def _mid_page_size(self) -> int:
+        # header + separator + blank + footer (+ optional detail lines)
+        extra = 0
+        if self.current_top:
+            extra = len(self._mid_header_detail_lines(self.current_top))
+        return list_page_size(content_chrome=4 + extra)
+
+    def _move_top_cursor(self, delta: int):
+        n = len(self.top_items)
+        self.top_cursor = move_list_cursor(self.top_cursor, delta, n)
+        self.top_offset = clamp_list_offset(
+            self.top_cursor, self.top_offset, self._top_page_size(), n,
+        )
+
+    def _move_mid_cursor(self, delta: int):
+        if not self.current_top:
+            return
+        n = len(self._visible_children(self.current_top))
+        self.mid_cursor = move_list_cursor(self.mid_cursor, delta, n)
+        self.mid_offset = clamp_list_offset(
+            self.mid_cursor, self.mid_offset, self._mid_page_size(), n,
+        )
 
     # ------------------------------------------------------------------
     # Delete flows
@@ -296,15 +338,25 @@ class ListDrillTUI(ConfirmMixin, MessageScrollMixin):
         lines = [("class:header", f" {self.APP_TITLE}\n")]
         lines.append(("class:separator", " " + "─" * 80 + "\n"))
 
-        for i, top in enumerate(self.top_items):
+        n = len(self.top_items)
+        page = self._top_page_size()
+        self.top_offset = clamp_list_offset(self.top_cursor, self.top_offset, page, n)
+        start = self.top_offset
+        end = min(n, start + page)
+
+        for i in range(start, end):
+            top = self.top_items[i]
             cursor = i == self.top_cursor
             selected = i in self.sel_top
-            n = len(self._top_children(top))
+            n_children = len(self._top_children(top))
             sz = format_size(self._top_size(top))
             sel_char = "✓" if selected else " "
             marker = f"▸{sel_char}" if cursor else f" {sel_char}"
             style = "class:cursor" if cursor else ("class:selected" if selected else "")
-            line = f" {marker} {self._top_label(top):<47.47}  {n:3d} {self.MID_NOUN_PLURAL}  {sz:>6s}\n"
+            line = (
+                f" {marker} {self._top_label(top):<47.47}  "
+                f"{n_children:3d} {self.MID_NOUN_PLURAL}  {sz:>6s}\n"
+            )
             lines.append((style, line))
 
         if not self.top_items:
@@ -312,9 +364,12 @@ class ListDrillTUI(ConfirmMixin, MessageScrollMixin):
 
         total = sum(len(self._top_children(t)) for t in self.top_items)
         total_sz = sum(self._top_size(t) for t in self.top_items)
+        range_note = ""
+        if n > page:
+            range_note = f"  [{start + 1}-{end}/{n}]"
         lines.append(("class:footer",
                        f"\n  {len(self.top_items)} {self.TOP_NOUN_PLURAL}, {total} total "
-                       f"{self.MID_NOUN_PLURAL}, {format_size(total_sz)}\n"))
+                       f"{self.MID_NOUN_PLURAL}, {format_size(total_sz)}{range_note}\n"))
         return lines
 
     def _render_mid(self):
@@ -328,7 +383,14 @@ class ListDrillTUI(ConfirmMixin, MessageScrollMixin):
         lines.extend(self._mid_header_detail_lines(top))
         lines.append(("class:separator", " " + "─" * 80 + "\n"))
 
-        for i, item in enumerate(items):
+        n = len(items)
+        page = self._mid_page_size()
+        self.mid_offset = clamp_list_offset(self.mid_cursor, self.mid_offset, page, n)
+        start = self.mid_offset
+        end = min(n, start + page)
+
+        for i in range(start, end):
+            item = items[i]
             cursor = i == self.mid_cursor
             selected = i in self.sel_mid
             sel_char = "✓" if selected else " "
@@ -339,7 +401,8 @@ class ListDrillTUI(ConfirmMixin, MessageScrollMixin):
         if not items:
             lines.append(("", f"  {self.NO_MID_MSG}\n"))
 
-        lines.append(("class:footer", f"\n  {len(items)} {self.MID_NOUN_PLURAL}\n"))
+        range_note = f"  [{start + 1}-{end}/{n}]" if n > page else ""
+        lines.append(("class:footer", f"\n  {len(items)} {self.MID_NOUN_PLURAL}{range_note}\n"))
         return lines
 
     def _render_main(self):
@@ -364,7 +427,7 @@ class ListDrillTUI(ConfirmMixin, MessageScrollMixin):
             ]
             if self.SUPPORTS_RECONCILE:
                 items.append(("class:toolbar", " r:Reconcile  "))
-            items += [("class:toolbar", " q:Quit  "), ("class:toolbar", " ↑↓:Navigate  ")]
+            items += [("class:toolbar", " q:Quit  "), ("class:toolbar", " ↑↓/PgUp/PgDn:Navigate  ")]
             if self.SUPPORTS_TOP_SELECT and self.sel_top:
                 items.append(("class:toolbar.count", f" {len(self.sel_top)} selected  "))
             return items
@@ -379,13 +442,13 @@ class ListDrillTUI(ConfirmMixin, MessageScrollMixin):
             items += [
                 ("class:toolbar", f" {self.DELETE_ALL_KEY}:Delete all  "),
                 ("class:toolbar", " Esc:Back  "),
-                ("class:toolbar", " ↑↓:Navigate  "),
+                ("class:toolbar", " ↑↓/PgUp/PgDn:Navigate  "),
             ]
             if self.sel_mid:
                 items.append(("class:toolbar.count", f" {len(self.sel_mid)} selected  "))
             return items
         elif self.view == VIEW_MESSAGES:
-            items = [("class:toolbar", " ↑↓:Scroll  "), ("class:toolbar", " d:Delete  ")]
+            items = [("class:toolbar", " ↑↓/PgUp/PgDn:Scroll  "), ("class:toolbar", " d:Delete  ")]
             if self.SUPPORTS_ARCHIVE:
                 items.append(("class:toolbar", " a:Archive  "))
             items.append(("class:toolbar", " Esc:Back  "))
@@ -409,32 +472,37 @@ class ListDrillTUI(ConfirmMixin, MessageScrollMixin):
 
     def _handle_up(self, event):
         if self.view == VIEW_TOP and self.top_items:
-            self.top_cursor = max(0, self.top_cursor - 1)
+            self._move_top_cursor(-1)
         elif self.view == VIEW_MID and self.current_top:
-            n = len(self._visible_children(self.current_top))
-            self.mid_cursor = max(0, self.mid_cursor - 1) if n else 0
+            self._move_mid_cursor(-1)
         elif self.view == VIEW_MESSAGES:
             self._handle_msg_up()
         event.app.invalidate()
 
     def _handle_down(self, event):
         if self.view == VIEW_TOP and self.top_items:
-            self.top_cursor = min(len(self.top_items) - 1, self.top_cursor + 1)
+            self._move_top_cursor(1)
         elif self.view == VIEW_MID and self.current_top:
-            n = len(self._visible_children(self.current_top))
-            if n:
-                self.mid_cursor = min(n - 1, self.mid_cursor + 1)
+            self._move_mid_cursor(1)
         elif self.view == VIEW_MESSAGES:
             self._handle_msg_down()
         event.app.invalidate()
 
     def _handle_page_up(self, event):
-        if self.view == VIEW_MESSAGES:
+        if self.view == VIEW_TOP and self.top_items:
+            self._move_top_cursor(-self._top_page_size())
+        elif self.view == VIEW_MID and self.current_top:
+            self._move_mid_cursor(-self._mid_page_size())
+        elif self.view == VIEW_MESSAGES:
             self._handle_msg_page_up()
         event.app.invalidate()
 
     def _handle_page_down(self, event):
-        if self.view == VIEW_MESSAGES:
+        if self.view == VIEW_TOP and self.top_items:
+            self._move_top_cursor(self._top_page_size())
+        elif self.view == VIEW_MID and self.current_top:
+            self._move_mid_cursor(self._mid_page_size())
+        elif self.view == VIEW_MESSAGES:
             self._handle_msg_page_down()
         event.app.invalidate()
 
