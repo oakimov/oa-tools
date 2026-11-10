@@ -40,6 +40,8 @@ coverage.xml
 .claude/settings.local.json
 .idea/
 .vscode/
+.cursor/
+.devin/
 *.swp
 *.swo
 *~
@@ -51,6 +53,11 @@ coverage.xml
 
 # Node.js
 **/node_modules/
+
+# Rust / Swift build outputs
+**/target/
+**/.build/
+session-cleaner/macapp/build/
 
 # Extracted archives (runtime output)
 *.extracted/
