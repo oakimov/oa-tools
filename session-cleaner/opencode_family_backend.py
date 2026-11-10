@@ -125,7 +125,11 @@ def _get_db(cfg: ToolConfig) -> sqlite3.Connection:
         else:
             if not os.path.isfile(key):
                 raise SystemExit(f"{cfg.display_name} database not found at {key}")
-            conn = sqlite3.connect(key)
+            conn = sqlite3.connect(key, timeout=10)
+        try:
+            conn.execute("PRAGMA busy_timeout=5000")
+        except sqlite3.Error:
+            pass
         conn.row_factory = sqlite3.Row
         _conn_cache[key] = conn
     return _conn_cache[key]
@@ -484,28 +488,89 @@ _CHILD_TABLES = (
     "session_share",
 )
 
+# Event-sourced rows — see opencode_backend._EVENT_TABLES: the event log
+# must go with the session or a later sync/replay re-projects it.
 
-def delete_session(cfg: ToolConfig, session_id: str) -> dict:
+
+def _table_exists(db: sqlite3.Connection, name: str) -> bool:
+    try:
+        return bool(db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (name,),
+        ).fetchone())
+    except sqlite3.Error:
+        return False
+
+
+def delete_session(cfg: ToolConfig, session_id: str, _seen=None) -> dict:
+    """Delete a session and every artifact scoped to it. Returns stats.
+
+    Mirrors official `Session.remove`: forked children (parent_id) first,
+    then projection rows, the session row, and the event-log aggregate.
+    Tables missing from older DBs are skipped.
+    """
     db = _get_db(cfg)
     stats: Dict[str, int] = {table: 0 for table in _CHILD_TABLES}
-    stats["session"] = 0
+    stats.update({"session": 0, "events": 0, "event_sequences": 0,
+                  "child_sessions": 0})
+    _seen = _seen if _seen is not None else set()
+    if session_id in _seen:
+        return stats
+    _seen.add(session_id)
+
+    try:
+        children = [r[0] for r in db.execute(
+            "SELECT id FROM session WHERE parent_id = ?", (session_id,)).fetchall()]
+    except sqlite3.Error:
+        children = []
+    for child in children:
+        if child == session_id:
+            continue
+        sub = delete_session(cfg, child, _seen)
+        for key, value in sub.items():
+            if isinstance(value, int):
+                stats[key] = stats.get(key, 0) + value
+    stats["child_sessions"] += len(children)
 
     for table in _CHILD_TABLES:
-        cur = db.execute(f"DELETE FROM {table} WHERE session_id = ?", (session_id,))
-        stats[table] = cur.rowcount
+        if not _table_exists(db, table):
+            continue
+        try:
+            cur = db.execute(f"DELETE FROM {table} WHERE session_id = ?", (session_id,))
+            stats[table] += cur.rowcount
+        except sqlite3.Error:
+            pass
 
-    cur = db.execute("DELETE FROM session WHERE id = ?", (session_id,))
-    stats["session"] = cur.rowcount
+    try:
+        cur = db.execute("DELETE FROM session WHERE id = ?", (session_id,))
+        stats["session"] += cur.rowcount
+    except sqlite3.Error:
+        pass
+
+    if _table_exists(db, "event"):
+        try:
+            cur = db.execute("DELETE FROM event WHERE aggregate_id = ?", (session_id,))
+            stats["events"] += cur.rowcount
+        except sqlite3.Error:
+            pass
+    if _table_exists(db, "event_sequence"):
+        try:
+            cur = db.execute(
+                "DELETE FROM event_sequence WHERE aggregate_id = ?", (session_id,))
+            stats["event_sequences"] += cur.rowcount
+        except sqlite3.Error:
+            pass
     db.commit()
 
     return stats
 
 
 def delete_sessions(cfg: ToolConfig, session_ids: List[str]) -> dict:
-    total: Dict[str, int] = {"sessions": 0, "messages": 0, "parts": 0}
+    total: Dict[str, int] = {"sessions": 0, "messages": 0, "parts": 0, "events": 0}
     for sid in session_ids:
         r = delete_session(cfg, sid)
         total["sessions"] += r["session"]
         total["messages"] += r["message"]
         total["parts"] += r["part"]
+        total["events"] += r["events"]
     return total

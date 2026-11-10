@@ -280,7 +280,10 @@ def scan_memories(memory_dir: str) -> List[MemoryInfo]:
         fm_match = re.match(r"^---\s*\n(.*?)\n---", content, re.DOTALL)
         if fm_match:
             fm_text = fm_match.group(1)
-            for line in fm_text.split("\n"):
+            for raw_line in fm_text.split("\n"):
+                # Strip first: `type` and `originSessionId` are nested under a
+                # `metadata:` key, so matching the raw line misses both.
+                line = raw_line.strip()
                 if line.startswith("name:"):
                     name = line.split(":", 1)[1].strip().strip('"').strip("'")
                 elif line.startswith("description:"):

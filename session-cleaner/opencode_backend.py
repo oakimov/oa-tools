@@ -6,7 +6,10 @@ directory a session ran in directly (unlike Codex, no need to peek into a
 transcript file), `message`/`part` hold the conversation turns, and a handful
 of small side tables (`todo`, `session_input`, `session_context_epoch`,
 `session_message`, `session_share`) hold session-scoped extras that all
-cascade off `session.id`. A parallel per-session diff file lives under
+cascade off `session.id`. The durable event log (`event`/`event_sequence`)
+is the source of truth projections rebuild from, so deletion removes the
+session's aggregate there too — otherwise a later sync/replay resurrects
+it. A parallel per-session diff file lives under
 storage/session_diff/{session_id}.json.
 """
 
@@ -43,6 +46,14 @@ _CHILD_TABLES = (
     "session_share",
 )
 
+# Event-sourced rows. Official `Session.remove`
+# (packages/opencode/src/session/session.ts) publishes Deleted — whose
+# projector deletes the session row — and then removes the aggregate's event
+# log (packages/core/src/event.ts `remove`). Deleting only the projection
+# tables leaves session.created/message events behind, and a later
+# sync/replay re-projects the session row — the delete "doesn't stick".
+_EVENT_TABLES = ("event", "event_sequence")
+
 # ---------------------------------------------------------------------------
 # Data model
 # ---------------------------------------------------------------------------
@@ -77,7 +88,8 @@ def _get_db() -> sqlite3.Connection:
     if _conn is None:
         if not os.path.isfile(DB_PATH):
             raise SystemExit(f"OpenCode database not found at {DB_PATH}")
-        _conn = sqlite3.connect(DB_PATH)
+        _conn = sqlite3.connect(DB_PATH, timeout=10)
+        _conn.execute("PRAGMA busy_timeout=5000")
         _conn.row_factory = sqlite3.Row
     return _conn
 
@@ -372,19 +384,76 @@ def import_transcript(transcript, target_cwd: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def delete_session(session_id: str) -> dict:
-    """Delete a session and every artifact scoped to it. Returns stats."""
+def _table_exists(db: sqlite3.Connection, name: str) -> bool:
+    try:
+        return bool(db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (name,),
+        ).fetchone())
+    except sqlite3.Error:
+        return False
+
+
+def delete_session(session_id: str, _seen=None) -> dict:
+    """Delete a session and every artifact scoped to it. Returns stats.
+
+    Mirrors official `Session.remove`: forked children (parent_id) are
+    removed first, then the projection rows, the session row, and the
+    event-log aggregate (event/event_sequence) so a later sync/replay
+    cannot resurrect the session. Tables missing from older DBs are
+    skipped.
+    """
     db = _get_db()
     stats = {table: 0 for table in _CHILD_TABLES}
-    stats["session"] = 0
-    stats["diff_file"] = 0
+    stats.update({"session": 0, "events": 0, "event_sequences": 0,
+                  "child_sessions": 0, "diff_file": 0})
+    _seen = _seen if _seen is not None else set()
+    if session_id in _seen:
+        return stats
+    _seen.add(session_id)
+
+    try:
+        children = [r[0] for r in db.execute(
+            "SELECT id FROM session WHERE parent_id = ?", (session_id,)).fetchall()]
+    except sqlite3.Error:
+        children = []
+    for child in children:
+        if child == session_id:
+            continue
+        sub = delete_session(child, _seen)
+        for key, value in sub.items():
+            if isinstance(value, int):
+                stats[key] = stats.get(key, 0) + value
+    stats["child_sessions"] += len(children)
 
     for table in _CHILD_TABLES:
-        cur = db.execute(f"DELETE FROM {table} WHERE session_id = ?", (session_id,))
-        stats[table] = cur.rowcount
+        if not _table_exists(db, table):
+            continue
+        try:
+            cur = db.execute(f"DELETE FROM {table} WHERE session_id = ?", (session_id,))
+            stats[table] += cur.rowcount
+        except sqlite3.Error:
+            pass
 
-    cur = db.execute("DELETE FROM session WHERE id = ?", (session_id,))
-    stats["session"] = cur.rowcount
+    try:
+        cur = db.execute("DELETE FROM session WHERE id = ?", (session_id,))
+        stats["session"] += cur.rowcount
+    except sqlite3.Error:
+        pass
+
+    if _table_exists(db, "event"):
+        try:
+            cur = db.execute("DELETE FROM event WHERE aggregate_id = ?", (session_id,))
+            stats["events"] += cur.rowcount
+        except sqlite3.Error:
+            pass
+    if _table_exists(db, "event_sequence"):
+        try:
+            cur = db.execute(
+                "DELETE FROM event_sequence WHERE aggregate_id = ?", (session_id,))
+            stats["event_sequences"] += cur.rowcount
+        except sqlite3.Error:
+            pass
     db.commit()
 
     diff_path = _diff_path(session_id)
@@ -397,11 +466,12 @@ def delete_session(session_id: str) -> dict:
 
 def delete_sessions(session_ids: List[str]) -> dict:
     """Delete multiple sessions. Returns aggregate stats."""
-    total = {"sessions": 0, "messages": 0, "parts": 0, "bytes": 0}
+    total = {"sessions": 0, "messages": 0, "parts": 0, "bytes": 0, "events": 0}
     for sid in session_ids:
         r = delete_session(sid)
         total["sessions"] += r["session"]
         total["messages"] += r["message"]
         total["parts"] += r["part"]
         total["bytes"] += r["diff_file"]
+        total["events"] += r["events"]
     return total
