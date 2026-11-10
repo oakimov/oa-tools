@@ -35,9 +35,7 @@
     "deny": [
       "Read(**/env)",
       "Read(**/.env)",
-      "Read(**/.env.*)",
-      "mcp__web_reader__webReader",
-      "mcp__4_5v_mcp__analyze_image"
+      "Read(**/.env.*)"
     ]
   },
   "skillOverrides": {
