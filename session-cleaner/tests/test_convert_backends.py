@@ -45,16 +45,19 @@ class TestBackendRegistry(unittest.TestCase):
             "KiloCode",
             "MiMoCode",
             "pi.dev",
+            "Oh My Pi",
+            "Devin CLI",
         }
         self.assertEqual(set(BACKENDS.keys()), expected)
 
-    def test_detect_returns_all_nine(self):
+    def test_detect_returns_all_eleven(self):
         results = detect_tools()
-        self.assertEqual(len(results), 9)
+        self.assertEqual(len(results), 11)
         names = [r[0] for r in results]
         self.assertIn("OpenCode", names)
         self.assertIn("KiloCode", names)
         self.assertIn("MiMoCode", names)
+        self.assertIn("Oh My Pi", names)
 
     def test_each_factory_returns_instance(self):
         for name, factory in BACKENDS.items():
@@ -203,6 +206,54 @@ class TestPiExportImport(unittest.TestCase):
             new_id = pi_backend.import_transcript(t, "/tmp/test")
             self.assertTrue(len(new_id) > 10)
             projects = pi_backend.scan_projects()
+            all_ids = [s.session_id for p in projects for s in p.sessions]
+            self.assertIn(new_id, all_ids)
+
+
+class TestOmpExportImport(unittest.TestCase):
+    """Test Oh My Pi export/import round-trip."""
+
+    def setUp(self):
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self._sessions_dir = os.path.join(self._tmpdir.name, "sessions")
+        os.makedirs(self._sessions_dir)
+
+    def tearDown(self):
+        self._tmpdir.cleanup()
+
+    def test_round_trip(self):
+        import omp_backend
+        sid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        proj = os.path.join(self._sessions_dir, "-tmp-test")
+        os.makedirs(proj)
+        path = os.path.join(proj, f"2024-06-15T10-00-00-000Z_{sid}.jsonl")
+        with open(path, "w") as f:
+            f.write(json.dumps({"type": "title", "v": 1, "title": "Hello", "source": "auto", "updatedAt": "2024-06-15T10:00:00Z"}) + "\n")
+            f.write(json.dumps({"type": "session", "version": 3, "id": sid, "cwd": "/tmp/test", "title": "Hello", "timestamp": "2024-06-15T10:00:00Z"}) + "\n")
+            f.write(json.dumps({"type": "message", "timestamp": "2024-06-15T10:00:01Z", "message": {"role": "user", "content": [{"type": "text", "text": "hi"}]}}) + "\n")
+            f.write(json.dumps({"type": "message", "timestamp": "2024-06-15T10:00:02Z", "message": {"role": "assistant", "content": [{"type": "text", "text": "yo"}, {"type": "toolCall", "name": "Bash", "arguments": {"command": "pwd"}}]}}) + "\n")
+            f.write(json.dumps({"type": "message", "timestamp": "2024-06-15T10:00:03Z", "message": {"role": "toolResult", "content": [{"type": "text", "text": "/tmp/test"}]}}) + "\n")
+
+        with patch.object(omp_backend, "SESSIONS_DIR", self._sessions_dir):
+            with patch.object(omp_backend, "HISTORY_DB", os.path.join(self._tmpdir.name, "missing.db")):
+                projects = omp_backend.scan_projects()
+                self.assertEqual(len(projects), 1)
+                sess = projects[0].sessions[0]
+                transcript = omp_backend.export_transcript(sess)
+                self.assertEqual(transcript.source_tool, "omp")
+                self.assertEqual(transcript.title, "Hello")
+                self.assertEqual(len(transcript.messages), 4)
+
+    def test_import_produces_readable_file(self):
+        import omp_backend
+        t = Transcript(source_tool="omp", session_id="test", title="Test", cwd="/tmp", created_at="", updated_at="", messages=[
+            TranscriptMessage(role="user", kind="text", text="hello"),
+            TranscriptMessage(role="assistant", kind="text", text="world"),
+        ])
+        with patch.object(omp_backend, "SESSIONS_DIR", self._sessions_dir):
+            new_id = omp_backend.import_transcript(t, "/tmp/test")
+            self.assertTrue(len(new_id) > 10)
+            projects = omp_backend.scan_projects()
             all_ids = [s.session_id for p in projects for s in p.sessions]
             self.assertIn(new_id, all_ids)
 

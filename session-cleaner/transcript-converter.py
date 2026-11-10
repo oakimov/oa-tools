@@ -16,7 +16,10 @@ from tui_kit import (
     STYLE,
     bind_keys,
     clamp,
+    clamp_list_offset,
     HAS_TUI,
+    list_page_size,
+    move_list_cursor,
     require_tui,
     run_custom,
 )
@@ -74,12 +77,15 @@ class ConverterTUI(ConfirmMixin, MessageScrollMixin):
         # Project/session tree
         self._projects: list = []
         self._top_cursor: int = 0
+        self._top_offset: int = 0
         self._sel_top: set = set()
         self._current_project: Any = None
 
         self._mid_cursor: int = 0
+        self._mid_offset: int = 0
         self._sel_mid: set = set()
         self._current_session: Any = None
+        self._dropdown_offset: int = 0
 
         # Migration state
         self._migrate_state: str = M_IDLE
@@ -128,10 +134,12 @@ class ConverterTUI(ConfirmMixin, MessageScrollMixin):
         else:
             self._projects = []
         self._top_cursor = min(self._top_cursor, max(0, len(self._projects) - 1)) if self._projects else 0
+        self._top_offset = 0
         self._current_project = None
         self._current_session = None
         self._sel_top.clear()
         self._sel_mid.clear()
+        self._mid_offset = 0
         self._view = V_TOP
 
     # ------------------------------------------------------------------
@@ -141,6 +149,7 @@ class ConverterTUI(ConfirmMixin, MessageScrollMixin):
     def _open_dropdown(self, dtype: int) -> None:
         self._dropdown_type = dtype
         self._dropdown_cursor = 0
+        self._dropdown_offset = 0
         self._dropdown_tools = [n for n in self._tool_names if n != self._other_tool_name(dtype)]
         self._dropdown_available = {n: self._tool_available.get(n, False) for n in self._dropdown_tools}
         self._dropdown_open = True
@@ -209,11 +218,42 @@ class ConverterTUI(ConfirmMixin, MessageScrollMixin):
             return
         self._current_project = self._projects[self._top_cursor]
         self._mid_cursor = 0
+        self._mid_offset = 0
         self._sel_mid.clear()
         # Pass encoded_dir to Claude backends
         if hasattr(self._source, "set_encoded_dir") and hasattr(self._current_project, "encoded_dir"):
             self._source.set_encoded_dir(self._current_project.encoded_dir)
         self._view = V_MID
+
+    def _top_page_size(self) -> int:
+        return list_page_size(content_chrome=4)
+
+    def _mid_page_size(self) -> int:
+        return list_page_size(content_chrome=4)
+
+    def _dropdown_page_size(self) -> int:
+        return list_page_size(content_chrome=4)
+
+    def _move_top_cursor(self, delta: int) -> None:
+        n = len(self._projects)
+        self._top_cursor = move_list_cursor(self._top_cursor, delta, n)
+        self._top_offset = clamp_list_offset(
+            self._top_cursor, self._top_offset, self._top_page_size(), n,
+        )
+
+    def _move_mid_cursor(self, delta: int) -> None:
+        n = len(self._visible_children())
+        self._mid_cursor = move_list_cursor(self._mid_cursor, delta, n)
+        self._mid_offset = clamp_list_offset(
+            self._mid_cursor, self._mid_offset, self._mid_page_size(), n,
+        )
+
+    def _move_dropdown_cursor(self, delta: int) -> None:
+        n = len(self._dropdown_tools)
+        self._dropdown_cursor = move_list_cursor(self._dropdown_cursor, delta, n)
+        self._dropdown_offset = clamp_list_offset(
+            self._dropdown_cursor, self._dropdown_offset, self._dropdown_page_size(), n,
+        )
 
     def _enter_mid(self) -> None:
         if not self._current_project or not self._source:
@@ -347,17 +387,24 @@ class ConverterTUI(ConfirmMixin, MessageScrollMixin):
         lines = [("class:header", f" {self.APP_TITLE}  —  {self._source_name}\n")]
         lines.append(("class:separator", " " + "─" * 80 + "\n"))
 
-        for i, proj in enumerate(self._projects):
+        n = len(self._projects)
+        page = self._top_page_size()
+        self._top_offset = clamp_list_offset(self._top_cursor, self._top_offset, page, n)
+        start = self._top_offset
+        end = min(n, start + page)
+
+        for i in range(start, end):
+            proj = self._projects[i]
             cursor = i == self._top_cursor
             selected = i in self._sel_top
             sel_char = "✓" if selected else " "
             marker = f"▸{sel_char}" if cursor else f" {sel_char}"
             style = "class:cursor" if cursor else ("class:selected" if selected else "")
             label = self._source.top_label(proj) if self._source else ""
-            n = len(self._source.top_children(proj)) if self._source else 0
+            n_children = len(self._source.top_children(proj)) if self._source else 0
             sz = self._source.top_size(proj) if self._source else 0
             from common import format_size
-            line = f" {marker} {label:<47.47s}  {n:3d} sessions  {format_size(sz):>6s}\n"
+            line = f" {marker} {label:<47.47s}  {n_children:3d} sessions  {format_size(sz):>6s}\n"
             lines.append((style, line))
 
         if not self._projects:
@@ -365,9 +412,11 @@ class ConverterTUI(ConfirmMixin, MessageScrollMixin):
 
         from common import format_size
         total = sum(len(self._source.top_children(p)) for p in self._projects) if self._source else 0
-        total_sz = sum(self._source.top_size(p) for p in self._projects)
+        total_sz = sum(self._source.top_size(p) for p in self._projects) if self._source else 0
+        range_note = f"  [{start + 1}-{end}/{n}]" if n > page else ""
         lines.append(("class:footer",
-                       f"\n  {len(self._projects)} projects, {total} total sessions, {format_size(total_sz)}\n"))
+                       f"\n  {len(self._projects)} projects, {total} total sessions, "
+                       f"{format_size(total_sz)}{range_note}\n"))
         return lines
 
     def _render_mid(self):
@@ -379,7 +428,14 @@ class ConverterTUI(ConfirmMixin, MessageScrollMixin):
         lines = [("class:header", header)]
         lines.append(("class:separator", " " + "─" * 80 + "\n"))
 
-        for i, session in enumerate(items):
+        n = len(items)
+        page = self._mid_page_size()
+        self._mid_offset = clamp_list_offset(self._mid_cursor, self._mid_offset, page, n)
+        start = self._mid_offset
+        end = min(n, start + page)
+
+        for i in range(start, end):
+            session = items[i]
             cursor = i == self._mid_cursor
             selected = i in self._sel_mid
             sel_char = "✓" if selected else " "
@@ -394,7 +450,8 @@ class ConverterTUI(ConfirmMixin, MessageScrollMixin):
         if not items:
             lines.append(("", "  (no sessions)\n"))
 
-        lines.append(("class:footer", f"\n  {len(items)} sessions\n"))
+        range_note = f"  [{start + 1}-{end}/{n}]" if n > page else ""
+        lines.append(("class:footer", f"\n  {len(items)} sessions{range_note}\n"))
         return lines
 
     def _render_messages(self):
@@ -445,14 +502,23 @@ class ConverterTUI(ConfirmMixin, MessageScrollMixin):
         title = "Select source tool" if self._dropdown_type == 0 else "Select target tool"
         lines = [("class:header", f" {title}\n")]
         lines.append(("class:separator", " " + "─" * 40 + "\n"))
-        for i, name in enumerate(self._dropdown_tools):
+        n = len(self._dropdown_tools)
+        page = self._dropdown_page_size()
+        self._dropdown_offset = clamp_list_offset(
+            self._dropdown_cursor, self._dropdown_offset, page, n,
+        )
+        start = self._dropdown_offset
+        end = min(n, start + page)
+        for i in range(start, end):
+            name = self._dropdown_tools[i]
             cursor = i == self._dropdown_cursor
             avail = self._dropdown_available.get(name, False)
             marker = "▸" if cursor else " "
             style = "class:cursor" if cursor else ""
             avail_tag = " ✓" if avail else " ✗"
             lines.append((style, f" {marker} {name:<20s}{avail_tag}\n"))
-        lines.append(("class:footer", "\n  Enter:select  Esc:cancel\n"))
+        range_note = f"  [{start + 1}-{end}/{n}]" if n > page else ""
+        lines.append(("class:footer", f"\n  Enter:select  Esc:cancel{range_note}\n"))
         return lines
 
     def _render_status_bar(self):
@@ -482,32 +548,34 @@ class ConverterTUI(ConfirmMixin, MessageScrollMixin):
             items = [
                 ("class:toolbar", " Space:Select  "),
                 ("class:toolbar", " Enter:Open  "),
+                ("class:toolbar", " ↑↓/PgUp/PgDn:Navigate  "),
                 ("class:toolbar", " ↑:Toolbar  "),
                 ("class:toolbar", " q:Quit  "),
             ]
             if self._sel_top:
                 items.append(("class:toolbar.count", f" {len(self._sel_top)} projects  "))
-            items.append(("class:toolbar", " Ctrl+M:Migrate  "))
+            items.append(("class:toolbar", " Alt+M:Migrate  "))
             return items
         elif self._view == V_MID:
             items = [
                 ("class:toolbar", " Space:Select  "),
                 ("class:toolbar", " Enter:View  "),
+                ("class:toolbar", " ↑↓/PgUp/PgDn:Navigate  "),
                 ("class:toolbar", " Esc:Back  "),
             ]
             if self._sel_mid:
                 items.append(("class:toolbar.count", f" {len(self._sel_mid)} sessions  "))
-            items.append(("class:toolbar", " Ctrl+M:Migrate  "))
+            items.append(("class:toolbar", " Alt+M:Migrate  "))
             return items
         elif self._view == V_MSGS:
             return [
-                ("class:toolbar", " ↑↓:Scroll  "),
+                ("class:toolbar", " ↑↓/PgUp/PgDn:Scroll  "),
                 ("class:toolbar", " Esc:Back  "),
-                ("class:toolbar", " Ctrl+M:Migrate  "),
+                ("class:toolbar", " Alt+M:Migrate  "),
             ]
         elif self._view == V_DROPDOWN:
             return [
-                ("class:toolbar", " ↑↓:Navigate  "),
+                ("class:toolbar", " ↑↓/PgUp/PgDn:Navigate  "),
                 ("class:toolbar", " Enter:Select  "),
                 ("class:toolbar", " Esc:Cancel  "),
             ]
@@ -546,12 +614,11 @@ class ConverterTUI(ConfirmMixin, MessageScrollMixin):
 
     def _handle_up(self, event):
         if self._view == V_DROPDOWN:
-            self._dropdown_cursor = max(0, self._dropdown_cursor - 1)
+            self._move_dropdown_cursor(-1)
         elif self._view == V_TOP and self._projects:
-            self._top_cursor = max(0, self._top_cursor - 1)
+            self._move_top_cursor(-1)
         elif self._view == V_MID and self._current_project:
-            n = len(self._visible_children())
-            self._mid_cursor = max(0, self._mid_cursor - 1) if n else 0
+            self._move_mid_cursor(-1)
         elif self._view == V_MSGS:
             self._handle_msg_up()
         elif self._view == V_TOOLBAR:
@@ -560,13 +627,11 @@ class ConverterTUI(ConfirmMixin, MessageScrollMixin):
 
     def _handle_down(self, event):
         if self._view == V_DROPDOWN:
-            self._dropdown_cursor = min(len(self._dropdown_tools) - 1, self._dropdown_cursor + 1)
+            self._move_dropdown_cursor(1)
         elif self._view == V_TOP and self._projects:
-            self._top_cursor = min(len(self._projects) - 1, self._top_cursor + 1)
+            self._move_top_cursor(1)
         elif self._view == V_MID and self._current_project:
-            n = len(self._visible_children())
-            if n:
-                self._mid_cursor = min(n - 1, self._mid_cursor + 1)
+            self._move_mid_cursor(1)
         elif self._view == V_MSGS:
             self._handle_msg_down()
         elif self._view == V_TOOLBAR:
@@ -590,12 +655,24 @@ class ConverterTUI(ConfirmMixin, MessageScrollMixin):
         event.app.invalidate()
 
     def _handle_page_up(self, event):
-        if self._view == V_MSGS:
+        if self._view == V_DROPDOWN:
+            self._move_dropdown_cursor(-self._dropdown_page_size())
+        elif self._view == V_TOP and self._projects:
+            self._move_top_cursor(-self._top_page_size())
+        elif self._view == V_MID and self._current_project:
+            self._move_mid_cursor(-self._mid_page_size())
+        elif self._view == V_MSGS:
             self._handle_msg_page_up()
         event.app.invalidate()
 
     def _handle_page_down(self, event):
-        if self._view == V_MSGS:
+        if self._view == V_DROPDOWN:
+            self._move_dropdown_cursor(self._dropdown_page_size())
+        elif self._view == V_TOP and self._projects:
+            self._move_top_cursor(self._top_page_size())
+        elif self._view == V_MID and self._current_project:
+            self._move_mid_cursor(self._mid_page_size())
+        elif self._view == V_MSGS:
             self._handle_msg_page_down()
         event.app.invalidate()
 
@@ -608,6 +685,9 @@ class ConverterTUI(ConfirmMixin, MessageScrollMixin):
             self._enter_top()
         elif self._view == V_MID:
             self._enter_mid()
+        elif self._view == V_CONFIRM and self.confirm_action:
+            self._run_confirm()
+            self._go_back()
         event.app.invalidate()
 
     def _handle_escape(self, event):
@@ -645,7 +725,7 @@ class ConverterTUI(ConfirmMixin, MessageScrollMixin):
             self._toolbar_focus = 1 - self._toolbar_focus
         event.app.invalidate()
 
-    def _handle_ctrl_m(self, event):
+    def _handle_migrate(self, event):
         if self._view not in (V_DROPDOWN, V_CONFIRM):
             self._run_migration()
         event.app.invalidate()
@@ -674,13 +754,14 @@ class ConverterTUI(ConfirmMixin, MessageScrollMixin):
             "space": self._handle_space,
             "tab": self._handle_tab,
             "backspace": self._handle_escape,
-            "c-m": self._handle_ctrl_m,
             "y": self._handle_y,
         }
         return keys
 
     def run(self):
         kb = bind_keys(self._setup_keybindings())
+        # Alt+M as migration shortcut (Esc then M) — distinct from Enter
+        kb.add("escape", "m")(self._handle_migrate)
         root = self._build_layout()
         run_custom(root, kb)
 
